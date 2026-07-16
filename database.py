@@ -63,3 +63,21 @@ class TestResult(db.Model):
     duration_seconds = db.Column(db.Float, nullable=False)
     output = db.Column(db.Text, nullable=True)
 
+
+class PipelineExecution(db.Model):
+    """External CI information kept separate so existing databases upgrade safely."""
+
+    id = db.Column(db.Integer, primary_key=True)
+    run_id = db.Column(
+        db.Integer, db.ForeignKey("test_run.id"), nullable=False, unique=True
+    )
+    provider = db.Column(db.String(20), nullable=False)
+    selected_test_ids = db.Column(db.Text, nullable=False)
+    external_run_id = db.Column(db.String(200), nullable=True)
+    external_run_url = db.Column(db.String(1000), nullable=True)
+    status = db.Column(db.String(20), default="queued", nullable=False)
+    error_message = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), default=now_utc, nullable=False)
+    updated_at = db.Column(
+        db.DateTime(timezone=True), default=now_utc, onupdate=now_utc, nullable=False
+    )

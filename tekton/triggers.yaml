@@ -1,0 +1,63 @@
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerBinding
+metadata:
+  name: srija-test-binding
+spec:
+  params:
+    - name: pipeline-run-name
+      value: $(body.pipeline_run_name)
+    - name: repository-url
+      value: $(body.repository_url)
+    - name: commit-sha
+      value: $(body.commit_sha)
+    - name: bundle-url
+      value: $(body.bundle_url)
+    - name: callback-url
+      value: $(body.callback_url)
+---
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: srija-test-template
+spec:
+  params:
+    - name: pipeline-run-name
+    - name: repository-url
+    - name: commit-sha
+    - name: bundle-url
+    - name: callback-url
+  resourcetemplates:
+    - apiVersion: tekton.dev/v1
+      kind: PipelineRun
+      metadata:
+        name: $(tt.params.pipeline-run-name)
+        labels:
+          app.kubernetes.io/name: srija-test-runner
+      spec:
+        pipelineRef:
+          name: srija-test-pipeline
+        params:
+          - name: repository-url
+            value: $(tt.params.repository-url)
+          - name: commit-sha
+            value: $(tt.params.commit-sha)
+          - name: bundle-url
+            value: $(tt.params.bundle-url)
+          - name: callback-url
+            value: $(tt.params.callback-url)
+        workspaces:
+          - name: source
+            emptyDir: {}
+---
+apiVersion: triggers.tekton.dev/v1beta1
+kind: EventListener
+metadata:
+  name: srija-test-listener
+spec:
+  serviceAccountName: srija-tekton-trigger
+  triggers:
+    - name: execute-selected-tests
+      bindings:
+        - ref: srija-test-binding
+      template:
+        ref: srija-test-template

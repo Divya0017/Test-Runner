@@ -1,0 +1,179 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: srija-run-selected-tests
+spec:
+  description: Clone an exact commit, fetch selected tests, run pytest, and report results.
+  params:
+    - name: repository-url
+      type: string
+    - name: commit-sha
+      type: string
+    - name: bundle-url
+      type: string
+    - name: callback-url
+      type: string
+  workspaces:
+    - name: source
+  steps:
+    - name: execute
+      image: python:3.12-bookworm
+      env:
+        - name: REPOSITORY_URL
+          value: $(params.repository-url)
+        - name: COMMIT_SHA
+          value: $(params.commit-sha)
+        - name: BUNDLE_URL
+          value: $(params.bundle-url)
+        - name: CALLBACK_URL
+          value: $(params.callback-url)
+        - name: CI_CALLBACK_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: srija-ci-callback
+              key: token
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends git
+        python - <<'PY'
+        import json
+        import os
+        import shutil
+        import subprocess
+        import sys
+        import time
+        import urllib.request
+        from pathlib import Path
+
+        repository_url = os.environ["REPOSITORY_URL"]
+        commit_sha = os.environ["COMMIT_SHA"]
+        bundle_url = os.environ["BUNDLE_URL"]
+        callback_url = os.environ["CALLBACK_URL"]
+        callback_token = os.environ["CI_CALLBACK_TOKEN"]
+        repository_root = Path("/workspace/source/repository")
+
+        def request_json(url, method="GET", payload=None):
+            body = json.dumps(payload).encode() if payload is not None else None
+            request = urllib.request.Request(
+                url,
+                data=body,
+                method=method,
+                headers={
+                    "Authorization": f"Bearer {callback_token}",
+                    "Content-Type": "application/json",
+                },
+            )
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.loads(response.read().decode())
+
+        results = []
+        infrastructure_error = None
+        try:
+            shutil.rmtree(repository_root, ignore_errors=True)
+            subprocess.run(
+                ["git", "clone", "--quiet", repository_url, str(repository_root)],
+                check=True,
+                timeout=180,
+            )
+            subprocess.run(
+                ["git", "checkout", "--quiet", commit_sha],
+                cwd=repository_root,
+                check=True,
+                timeout=60,
+            )
+
+            bundle = request_json(bundle_url)
+            for test_case in bundle["tests"]:
+                if test_case["source"] != "generated":
+                    continue
+                relative_file = test_case["node_id"].split("::", 1)[0]
+                destination = (repository_root / relative_file).resolve()
+                if repository_root.resolve() not in destination.parents:
+                    raise RuntimeError("Generated test path escaped the repository")
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text(test_case["content"], encoding="utf-8")
+
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--quiet", "pytest"],
+                check=True,
+                timeout=300,
+            )
+            requirements = repository_root / "requirements.txt"
+            if requirements.exists():
+                subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "--quiet", "-r", str(requirements)],
+                    check=True,
+                    timeout=600,
+                )
+
+            for test_case in bundle["tests"]:
+                started = time.monotonic()
+                try:
+                    completed = subprocess.run(
+                        [sys.executable, "-m", "pytest", "-q", test_case["node_id"]],
+                        cwd=repository_root,
+                        text=True,
+                        capture_output=True,
+                        timeout=600,
+                        check=False,
+                    )
+                    output = (completed.stdout + "\n" + completed.stderr).strip()
+                    status = "passed" if completed.returncode == 0 else "failed"
+                except subprocess.TimeoutExpired as error:
+                    output = f"Test timed out after {error.timeout} seconds"
+                    status = "error"
+                results.append(
+                    {
+                        "test_case_id": test_case["id"],
+                        "status": status,
+                        "duration_seconds": round(time.monotonic() - started, 3),
+                        "output": output[-10000:],
+                    }
+                )
+        except Exception as error:
+            infrastructure_error = str(error)
+
+        callback_payload = {
+            "status": "failed" if infrastructure_error else "completed",
+            "error": infrastructure_error,
+            "results": results,
+        }
+        request_json(callback_url, method="POST", payload=callback_payload)
+        if infrastructure_error or any(result["status"] != "passed" for result in results):
+            raise SystemExit(1)
+        PY
+---
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: srija-test-pipeline
+spec:
+  params:
+    - name: repository-url
+      type: string
+    - name: commit-sha
+      type: string
+    - name: bundle-url
+      type: string
+    - name: callback-url
+      type: string
+  workspaces:
+    - name: source
+  tasks:
+    - name: run-selected-tests
+      taskRef:
+        name: srija-run-selected-tests
+      params:
+        - name: repository-url
+          value: $(params.repository-url)
+        - name: commit-sha
+          value: $(params.commit-sha)
+        - name: bundle-url
+          value: $(params.bundle-url)
+        - name: callback-url
+          value: $(params.callback-url)
+      workspaces:
+        - name: source
+          workspace: source

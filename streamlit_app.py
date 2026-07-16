@@ -36,6 +36,7 @@ st.markdown(
         border-radius:13px; margin:.6rem 0; background:rgba(128,128,128,.025);}
       .repo-card strong {font-size:1.03rem;} .repo-card small {color:#64748b;}
       .status-pass {color:#15803d; font-weight:750;} .status-fail {color:#b91c1c; font-weight:750;}
+      .status-pending {color:#d97706; font-weight:750;}
       .stButton>button, .stDownloadButton>button {border-radius:10px; min-height:42px; font-weight:650;}
       div[data-testid="stMetric"] {padding:.85rem 1rem; border:1px solid rgba(128,128,128,.18);
         border-radius:13px; background:rgba(128,128,128,.025);}
@@ -147,16 +148,42 @@ def safe_html_table(rows, columns):
 
 def show_run_details(run):
     st.subheader(f"Run #{run['run_id']} details")
-    st.caption(f"{run['repository_url']} · commit {run['commit_sha'][:10]} · {display_date(run['created_at'])}")
+    st.caption(
+        f"{run['repository_url']} · commit {run['commit_sha'][:10]} · "
+        f"{run.get('provider', 'local').title()} · {display_date(run['created_at'])}"
+    )
 
     columns = st.columns(4)
-    columns[0].metric("Tests", run["test_count"])
+    columns[0].metric("Tests", run.get("selected_test_count", run["test_count"]))
     columns[1].metric("Passed", run["passed_count"])
     columns[2].metric("Failed", run["failed_count"])
     duration = round(sum(result["duration_seconds"] for result in run["results"]), 3)
     columns[3].metric("Duration", f"{duration}s")
 
-    if run.get("reused"):
+    if run["status"] in {"queued", "running"}:
+        st.info(
+            f"Tekton execution is {run['status']}. Refresh to read the latest saved status.",
+            icon="⏳",
+        )
+        action_columns = st.columns(2)
+        if action_columns[0].button(
+            "🔄 Refresh status",
+            key=f"refresh_run_{run['run_id']}",
+            use_container_width=True,
+        ):
+            refreshed_run = api_get(f"/api/runs/{run['run_id']}")
+            if refreshed_run:
+                st.session_state.run = refreshed_run
+                st.rerun()
+        if run.get("external_run_url"):
+            action_columns[1].link_button(
+                "Open Tekton PipelineRun",
+                run["external_run_url"],
+                use_container_width=True,
+            )
+    elif run["status"] == "failed" and run.get("error_message"):
+        st.error(run["error_message"], icon="🚨")
+    elif run.get("reused"):
         st.info("The identical commit and test selection already ran. Saved results were reused.", icon="♻️")
     elif run["failed_count"] == 0 and run["test_count"]:
         st.success("All selected tests passed.", icon="🎉")
@@ -211,8 +238,16 @@ def dashboard_page():
         st.info("No test runs yet. Open **New Test Run** from the sidebar.")
     for run in data["recent_runs"]:
         name = repository_name(run["repository_url"])
-        status = "Passed" if run["failed_count"] == 0 and run["test_count"] else "Needs attention"
-        status_class = "status-pass" if status == "Passed" else "status-fail"
+        if run["status"] in {"queued", "running"}:
+            status = run["status"].title()
+        else:
+            status = "Passed" if run["failed_count"] == 0 and run["test_count"] else "Needs attention"
+        if status == "Passed":
+            status_class = "status-pass"
+        elif status in {"Queued", "Running"}:
+            status_class = "status-pending"
+        else:
+            status_class = "status-fail"
         st.markdown(
             f"""<div class="repo-card"><strong>#{run['run_id']} · {name}</strong><br>
             <small>{run['commit_sha'][:8]} · {display_date(run['created_at'])} · {run['test_count']} tests</small><br>
@@ -355,8 +390,8 @@ def new_run_page():
         disabled=not selected_ids,
     )
     if execute_clicked:
-        with st.status("Executing selected tests...", expanded=True) as status:
-            st.write(f"Running {len(selected_ids)} test(s) against commit {scan['commit_sha'][:8]}")
+        with st.status("Submitting selected tests...", expanded=True) as status:
+            st.write(f"Submitting {len(selected_ids)} test(s) for commit {scan['commit_sha'][:8]}")
             run = api_post(
                 "/api/execute",
                 {"project_id": scan["project_id"], "commit_sha": scan["commit_sha"], "test_ids": selected_ids},
@@ -364,7 +399,12 @@ def new_run_page():
             )
             if run:
                 st.session_state.run = run
-                label = "Existing run reused" if run["reused"] else "Execution completed"
+                if run["reused"]:
+                    label = "Existing run reused"
+                elif run["status"] == "queued":
+                    label = "Tekton PipelineRun queued"
+                else:
+                    label = "Execution completed"
                 status.update(label=label, state="complete", expanded=False)
             else:
                 status.update(label="Execution failed", state="error")
@@ -440,7 +480,12 @@ def projects_page():
 
     for project in projects:
         last_run = project["last_run"]
-        result = "No runs" if not last_run else ("Passed" if last_run["failed_count"] == 0 and last_run["test_count"] else "Needs attention")
+        if not last_run:
+            result = "No runs"
+        elif last_run["status"] in {"queued", "running"}:
+            result = last_run["status"].title()
+        else:
+            result = "Passed" if last_run["failed_count"] == 0 and last_run["test_count"] else "Needs attention"
         st.markdown(
             f"""<div class="repo-card"><strong>{repository_name(project['repository_url'])}</strong><br>
             <small>{project['repository_url']}</small><br><br>

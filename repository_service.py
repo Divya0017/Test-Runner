@@ -86,8 +86,18 @@ def scan_repository(repository_url):
         return commit_sha, discover_tests(root)
 
 
-def make_idempotency_key(repository_url, commit_sha, test_ids):
-    raw_value = "|".join([repository_url, commit_sha, *sorted(map(str, test_ids))])
+def make_idempotency_key(
+    repository_url, commit_sha, test_ids, provider="local", pipeline_version="v1"
+):
+    raw_value = "|".join(
+        [
+            repository_url,
+            commit_sha,
+            provider,
+            pipeline_version,
+            *sorted(map(str, test_ids)),
+        ]
+    )
     return hashlib.sha256(raw_value.encode("utf-8")).hexdigest()
 
 

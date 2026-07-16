@@ -1,3 +1,5 @@
+import hmac
+import json
 import os
 
 from dotenv import load_dotenv
@@ -5,6 +7,7 @@ from flask import Flask, jsonify, redirect, request
 from sqlalchemy.exc import IntegrityError
 
 from database import (
+    PipelineExecution,
     Project,
     RepositoryScan,
     TestCase,
@@ -13,6 +16,7 @@ from database import (
     db,
     now_utc,
 )
+from execution_providers import ExecutionRequest, get_execution_provider
 from generator_service import generate_tests_for_repository, generator_status
 from repository_service import (
     execute_tests,
@@ -35,6 +39,14 @@ def create_app(test_config=None):
         "DATABASE_URL", "sqlite:///test_runner.db"
     )
     app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    app.config["EXECUTION_PROVIDER"] = os.getenv("EXECUTION_PROVIDER", "local")
+    app.config["PIPELINE_VERSION"] = os.getenv("PIPELINE_VERSION", "v1")
+    app.config["TEKTON_EVENT_URL"] = os.getenv("TEKTON_EVENT_URL", "")
+    app.config["TEKTON_EVENT_TOKEN"] = os.getenv("TEKTON_EVENT_TOKEN", "")
+    app.config["TEKTON_DASHBOARD_URL"] = os.getenv("TEKTON_DASHBOARD_URL", "")
+    app.config["TEKTON_NAMESPACE"] = os.getenv("TEKTON_NAMESPACE", "default")
+    app.config["PUBLIC_API_URL"] = os.getenv("PUBLIC_API_URL", "")
+    app.config["CI_CALLBACK_TOKEN"] = os.getenv("CI_CALLBACK_TOKEN", "")
     if test_config:
         app.config.update(test_config)
 
@@ -166,7 +178,18 @@ def create_app(test_config=None):
         if len(test_cases) != len(test_ids):
             return jsonify({"error": "One or more selected tests are invalid"}), 400
 
-        key = make_idempotency_key(project.repository_url, commit_sha, test_ids)
+        try:
+            provider = get_execution_provider(app.config, execute_tests)
+        except ValueError as error:
+            return jsonify({"error": str(error)}), 400
+
+        key = make_idempotency_key(
+            project.repository_url,
+            commit_sha,
+            test_ids,
+            provider=provider.name,
+            pipeline_version=app.config["PIPELINE_VERSION"],
+        )
         existing_run = TestRun.query.filter_by(idempotency_key=key).first()
         if existing_run:
             return jsonify(run_response(existing_run, reused=True))
@@ -175,10 +198,20 @@ def create_app(test_config=None):
             project_id=project.id,
             commit_sha=commit_sha,
             idempotency_key=key,
-            status="running",
+            status="queued" if provider.asynchronous else "running",
         )
         db.session.add(run)
         try:
+            db.session.flush()
+            if provider.asynchronous:
+                db.session.add(
+                    PipelineExecution(
+                        run_id=run.id,
+                        provider=provider.name,
+                        selected_test_ids=json.dumps(test_ids),
+                        status="queued",
+                    )
+                )
             db.session.commit()
         except IntegrityError:
             # Another request created the same run between our SELECT and INSERT.
@@ -186,8 +219,33 @@ def create_app(test_config=None):
             existing_run = TestRun.query.filter_by(idempotency_key=key).first()
             return jsonify(run_response(existing_run, reused=True))
 
+        request_data = ExecutionRequest(
+            run_id=run.id,
+            repository_url=project.repository_url,
+            commit_sha=commit_sha,
+            test_ids=test_ids,
+        )
+
+        if provider.asynchronous:
+            pipeline_execution = PipelineExecution.query.filter_by(run_id=run.id).first()
+            try:
+                trigger_result = provider.trigger(request_data)
+                pipeline_execution.external_run_id = trigger_result["external_run_id"]
+                pipeline_execution.external_run_url = trigger_result["external_run_url"]
+                db.session.commit()
+                return jsonify(run_response(run, reused=False)), 202
+            except RuntimeError as error:
+                run.status = "failed"
+                run.finished_at = now_utc()
+                pipeline_execution.status = "failed"
+                pipeline_execution.error_message = str(error)
+                db.session.commit()
+                response = run_response(run, reused=False)
+                response["error"] = str(error)
+                return jsonify(response), 502
+
         try:
-            for result in execute_tests(project.repository_url, commit_sha, test_cases):
+            for result in provider.execute(request_data, test_cases):
                 db.session.add(
                     TestResult(
                         run_id=run.id,
@@ -210,6 +268,130 @@ def create_app(test_config=None):
                 )
             )
         run.finished_at = now_utc()
+        db.session.commit()
+        return jsonify(run_response(run, reused=False))
+
+    def require_ci_token():
+        expected_token = app.config["CI_CALLBACK_TOKEN"].strip()
+        if not expected_token:
+            return jsonify({"error": "CI_CALLBACK_TOKEN is not configured"}), 503
+        authorization = request.headers.get("Authorization", "")
+        provided_token = authorization.removeprefix("Bearer ").strip()
+        if not hmac.compare_digest(provided_token, expected_token):
+            return jsonify({"error": "Invalid CI callback token"}), 401
+        return None
+
+    @app.get("/api/ci/runs/<int:run_id>/bundle")
+    def ci_run_bundle(run_id):
+        authorization_error = require_ci_token()
+        if authorization_error:
+            return authorization_error
+
+        run = db.session.get(TestRun, run_id)
+        pipeline_execution = PipelineExecution.query.filter_by(run_id=run_id).first()
+        if not run or not pipeline_execution:
+            return jsonify({"error": "Tekton run not found"}), 404
+
+        selected_ids = json.loads(pipeline_execution.selected_test_ids)
+        test_cases = TestCase.query.filter(TestCase.id.in_(selected_ids)).all()
+        test_case_by_id = {test_case.id: test_case for test_case in test_cases}
+        if len(test_case_by_id) != len(selected_ids):
+            return jsonify({"error": "One or more selected tests no longer exist"}), 409
+
+        run.status = "running"
+        pipeline_execution.status = "running"
+        db.session.commit()
+        project = db.session.get(Project, run.project_id)
+        return jsonify(
+            {
+                "run_id": run.id,
+                "repository_url": project.repository_url,
+                "commit_sha": run.commit_sha,
+                "tests": [
+                    {
+                        "id": test_case_by_id[test_id].id,
+                        "node_id": test_case_by_id[test_id].node_id,
+                        "source": test_case_by_id[test_id].source,
+                        "content": (
+                            test_case_by_id[test_id].content
+                            if test_case_by_id[test_id].source == "generated"
+                            else None
+                        ),
+                    }
+                    for test_id in selected_ids
+                ],
+            }
+        )
+
+    @app.post("/api/ci/runs/<int:run_id>/callback")
+    def ci_run_callback(run_id):
+        authorization_error = require_ci_token()
+        if authorization_error:
+            return authorization_error
+
+        run = db.session.get(TestRun, run_id)
+        pipeline_execution = PipelineExecution.query.filter_by(run_id=run_id).first()
+        if not run or not pipeline_execution:
+            return jsonify({"error": "Tekton run not found"}), 404
+
+        data = request.get_json() or {}
+        callback_status = data.get("status")
+        if callback_status not in {"running", "completed", "failed"}:
+            return jsonify({"error": "Invalid CI run status"}), 400
+
+        if callback_status == "running":
+            run.status = "running"
+            pipeline_execution.status = "running"
+            db.session.commit()
+            return jsonify(run_response(run, reused=False))
+
+        selected_ids = set(json.loads(pipeline_execution.selected_test_ids))
+        validated_results = []
+        for result in data.get("results") or []:
+            try:
+                test_case_id = int(result.get("test_case_id"))
+                duration_seconds = float(result.get("duration_seconds", 0))
+            except (TypeError, ValueError):
+                return jsonify({"error": "Invalid CI test result"}), 400
+            result_status = result.get("status")
+            if test_case_id not in selected_ids:
+                return jsonify({"error": "CI returned an unselected test"}), 400
+            if result_status not in {"passed", "failed", "error"}:
+                return jsonify({"error": "Invalid CI test status"}), 400
+            if duration_seconds < 0:
+                return jsonify({"error": "Test duration cannot be negative"}), 400
+            validated_results.append(
+                {
+                    "test_case_id": test_case_id,
+                    "status": result_status,
+                    "duration_seconds": duration_seconds,
+                    "output": str(result.get("output", ""))[-10000:],
+                }
+            )
+
+        for result in validated_results:
+            saved_result = TestResult.query.filter_by(
+                run_id=run.id, test_case_id=result["test_case_id"]
+            ).first()
+            if not saved_result:
+                saved_result = TestResult(
+                    run_id=run.id,
+                    test_case_id=result["test_case_id"],
+                    status=result["status"],
+                    duration_seconds=result["duration_seconds"],
+                )
+                db.session.add(saved_result)
+            saved_result.status = result["status"]
+            saved_result.duration_seconds = result["duration_seconds"]
+            saved_result.output = result["output"]
+
+        run.status = callback_status
+        run.finished_at = now_utc()
+        pipeline_execution.status = callback_status
+        error_message = data.get("error")
+        pipeline_execution.error_message = (
+            str(error_message)[-10000:] if error_message else None
+        )
         db.session.commit()
         return jsonify(run_response(run, reused=False))
 
@@ -276,6 +458,7 @@ def create_app(test_config=None):
             "test_case": TestCase,
             "test_run": TestRun,
             "test_result": TestResult,
+            "pipeline_execution": PipelineExecution,
         }
         tables = {}
         for table_name, model in models.items():
@@ -311,6 +494,16 @@ def scan_response(project, commit_sha, cached):
 def run_response(run, reused):
     results = TestResult.query.filter_by(run_id=run.id).all()
     project = db.session.get(Project, run.project_id)
+    pipeline_execution = PipelineExecution.query.filter_by(run_id=run.id).first()
+    selected_test_count = len(results)
+    if pipeline_execution:
+        selected_test_count = len(json.loads(pipeline_execution.selected_test_ids))
+    test_cases = {
+        test_case.id: test_case
+        for test_case in TestCase.query.filter(
+            TestCase.id.in_([result.test_case_id for result in results])
+        ).all()
+    }
     passed_count = sum(result.status == "passed" for result in results)
     failed_count = sum(result.status != "passed" for result in results)
     return {
@@ -318,6 +511,17 @@ def run_response(run, reused):
         "project_id": run.project_id,
         "repository_url": project.repository_url if project else "",
         "status": run.status,
+        "provider": pipeline_execution.provider if pipeline_execution else "local",
+        "selected_test_count": selected_test_count,
+        "external_run_id": (
+            pipeline_execution.external_run_id if pipeline_execution else None
+        ),
+        "external_run_url": (
+            pipeline_execution.external_run_url if pipeline_execution else None
+        ),
+        "error_message": (
+            pipeline_execution.error_message if pipeline_execution else None
+        ),
         "reused": reused,
         "commit_sha": run.commit_sha,
         "created_at": run.created_at.isoformat() if run.created_at else None,
@@ -329,8 +533,8 @@ def run_response(run, reused):
             {
                 "test_case_id": result.test_case_id,
                 "node_id": (
-                    db.session.get(TestCase, result.test_case_id).node_id
-                    if db.session.get(TestCase, result.test_case_id)
+                    test_cases[result.test_case_id].node_id
+                    if result.test_case_id in test_cases
                     else "Unknown test"
                 ),
                 "status": result.status,
