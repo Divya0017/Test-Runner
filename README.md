@@ -4,22 +4,22 @@ This project accepts a public GitHub repository, discovers pytest tests, lets th
 user select tests, executes them, and stores each result in a database.
 
 It is intentionally small: **Streamlit + Flask + SQLAlchemy**. There is no Redis
-and no background queue. Test execution is synchronous, so the browser waits for
-the Flask response.
+or application queue. Tests run locally by default, or asynchronously in Tekton
+when `EXECUTION_PROVIDER=tekton`.
 
 ## What each button does
 
 1. **Scan** clones the current commit and finds pytest test functions using Python's AST.
 2. **Generate** sends a bounded, secret-filtered set of repository files to OpenAI
    and stores structured pytest tests after validating their paths and syntax.
-3. **Execute** runs all selected tests and saves pass/fail output in the database.
+3. **Execute** runs selected tests locally or creates an idempotent Tekton PipelineRun.
 
 ## Idempotency
 
-Before execution, the API hashes the repository URL, exact commit SHA, and sorted
-test IDs. `test_run.idempotency_key` has a database unique constraint. Therefore,
-the same code and same test selection run only once. Later clicks reuse the saved
-run, and a simultaneous duplicate insert is also rejected safely by the database.
+Before execution, the API hashes the repository URL, exact commit SHA, sorted test
+IDs, execution provider, and pipeline version. `test_run.idempotency_key` has a
+database unique constraint. Therefore, the same request triggers only one local
+run or Tekton PipelineRun, including when two users click Execute together.
 
 ## Run locally
 
@@ -60,6 +60,59 @@ export DATABASE_URL='postgresql+psycopg://postgres:password@localhost/test_runne
 python app.py
 ```
 
+## Tekton execution
+
+The `tekton/` directory contains the Task, Pipeline, Trigger, and RBAC resources.
+The Flask application calls a Tekton EventListener; the PipelineRun then downloads
+the selected-test bundle, runs each pytest node, and posts results back to Flask.
+
+Apply the resources in this order:
+
+```bash
+kubectl apply -f tekton/rbac.yaml
+kubectl apply -f tekton/pipeline.yaml
+kubectl apply -f tekton/triggers.yaml
+```
+
+The example RBAC uses the `default` namespace and the standard EventListener
+ClusterRoles installed by Tekton Triggers. Change the namespace in
+`tekton/rbac.yaml` when deploying elsewhere.
+
+Create one callback token. Use the same value in the Kubernetes Secret and the
+Flask `CI_CALLBACK_TOKEN` environment variable:
+
+```bash
+kubectl create secret generic srija-ci-callback --from-literal=token='replace-with-a-long-random-value'
+```
+
+Example Flask configuration when Flask and Tekton run in the same Kubernetes
+namespace:
+
+```env
+EXECUTION_PROVIDER=tekton
+PIPELINE_VERSION=v1
+TEKTON_EVENT_URL=http://el-srija-test-listener.default.svc.cluster.local:8080
+TEKTON_NAMESPACE=default
+TEKTON_DASHBOARD_URL=https://tekton.example.com
+PUBLIC_API_URL=http://srija-api.default.svc.cluster.local:5050
+CI_CALLBACK_TOKEN=replace-with-the-same-long-random-value
+```
+
+`PUBLIC_API_URL` must be reachable from the Tekton Task pod; `localhost` will not
+work from inside the cluster. Keep the EventListener private or protect it at the
+ingress. `TEKTON_EVENT_TOKEN` is optional and is sent as a bearer token when your
+ingress validates one.
+
+Tekton execution states are:
+
+```text
+queued -> running -> completed
+                  -> failed
+```
+
+Opening the selected-test bundle changes the run from queued to running. The final
+callback is idempotent, so a repeated callback updates the same saved results.
+
 ## Demo target project
 
 `sample_flask_project/` is a separate Flask login/dashboard application with a
@@ -97,6 +150,8 @@ pytest -q
 | GET | `/api/runs/<id>` | Read a saved run |
 | GET | `/api/tests/<id>` | Read the stored source code for a test case |
 | GET | `/api/database` | Read all database tables for the local viewer |
+| GET | `/api/ci/runs/<id>/bundle` | Protected test bundle for Tekton |
+| POST | `/api/ci/runs/<id>/callback` | Protected Tekton status/result callback |
 
 ## Streamlit views
 
@@ -109,6 +164,8 @@ pytest -q
 ## Deliberate limitations
 
 - Public GitHub repositories only.
-- The repository must use dependencies already installed in the runner environment.
-- The API handles one request until it finishes; this is suitable for a demo, not a large production system.
+- Local execution uses dependencies installed in the Flask environment.
+- Tekton installs the target repository's root `requirements.txt` before pytest.
+- The supplied Tekton task uses a general Python image for clarity; production
+  environments should replace it with an approved, prebuilt runner image.
 - Only run repositories you trust. Production execution should use an isolated container.

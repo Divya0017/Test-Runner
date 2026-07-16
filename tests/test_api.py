@@ -21,6 +21,25 @@ def client():
         db.drop_all()
 
 
+@pytest.fixture()
+def tekton_client():
+    app = create_app(
+        {
+            "TESTING": True,
+            "SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:",
+            "EXECUTION_PROVIDER": "tekton",
+            "PIPELINE_VERSION": "test-v1",
+            "TEKTON_EVENT_URL": "https://tekton.example.test/events",
+            "PUBLIC_API_URL": "https://runner.example.test",
+            "CI_CALLBACK_TOKEN": "test-ci-token",
+        }
+    )
+    with app.test_client() as client:
+        yield client
+    with app.app_context():
+        db.drop_all()
+
+
 def test_health(client):
     response = client.get("/health")
     assert response.status_code == 200
@@ -147,12 +166,176 @@ def test_database_view_lists_all_tables(client):
     assert response.status_code == 200
     assert set(response.json["tables"]) == {
         "project",
+        "pipeline_execution",
         "repository_scan",
         "test_case",
         "test_run",
         "test_result",
     }
     assert response.json["tables"]["project"]["rows"] == []
+
+
+@patch("execution_providers.requests.post")
+@patch("app.scan_repository")
+def test_tekton_execution_bundle_and_callback_are_idempotent(
+    mock_scan, mock_tekton_post, tekton_client
+):
+    source = "def test_home():\n    assert True\n"
+    mock_scan.return_value = (
+        "1" * 40,
+        [{"node_id": "tests/test_app.py::test_home", "content": source}],
+    )
+    mock_tekton_post.return_value.raise_for_status.return_value = None
+
+    scan = tekton_client.post(
+        "/api/scan", json={"repository_url": "https://github.com/example/tekton-demo"}
+    ).json
+    payload = {
+        "project_id": scan["project_id"],
+        "commit_sha": scan["commit_sha"],
+        "test_ids": [scan["tests"][0]["id"]],
+    }
+
+    first = tekton_client.post("/api/execute", json=payload)
+    second = tekton_client.post("/api/execute", json=payload)
+
+    assert first.status_code == 202
+    assert first.json["status"] == "queued"
+    assert first.json["provider"] == "tekton"
+    assert first.json["selected_test_count"] == 1
+    assert first.json["external_run_id"] == f"srija-run-{first.json['run_id']}"
+    assert second.json["reused"] is True
+    assert second.json["run_id"] == first.json["run_id"]
+    mock_tekton_post.assert_called_once()
+    trigger_payload = mock_tekton_post.call_args.kwargs["json"]
+    assert trigger_payload["pipeline_run_name"] == f"srija-run-{first.json['run_id']}"
+    assert trigger_payload["bundle_url"].endswith(
+        f"/api/ci/runs/{first.json['run_id']}/bundle"
+    )
+
+    run_id = first.json["run_id"]
+    unauthorized = tekton_client.get(f"/api/ci/runs/{run_id}/bundle")
+    assert unauthorized.status_code == 401
+
+    headers = {"Authorization": "Bearer test-ci-token"}
+    bundle = tekton_client.get(f"/api/ci/runs/{run_id}/bundle", headers=headers)
+    assert bundle.status_code == 200
+    assert bundle.json["commit_sha"] == "1" * 40
+    assert bundle.json["tests"][0]["node_id"] == "tests/test_app.py::test_home"
+    assert bundle.json["tests"][0]["content"] is None
+
+    callback_payload = {
+        "status": "completed",
+        "results": [
+            {
+                "test_case_id": scan["tests"][0]["id"],
+                "status": "passed",
+                "duration_seconds": 0.2,
+                "output": "1 passed",
+            }
+        ],
+    }
+    completed = tekton_client.post(
+        f"/api/ci/runs/{run_id}/callback",
+        json=callback_payload,
+        headers=headers,
+    )
+    repeated = tekton_client.post(
+        f"/api/ci/runs/{run_id}/callback",
+        json=callback_payload,
+        headers=headers,
+    )
+
+    assert completed.status_code == 200
+    assert completed.json["status"] == "completed"
+    assert completed.json["passed_count"] == 1
+    assert repeated.json["passed_count"] == 1
+    with tekton_client.application.app_context():
+        from database import TestResult
+
+        assert TestResult.query.filter_by(run_id=run_id).count() == 1
+
+
+@patch("execution_providers.requests.post")
+@patch("app.scan_repository")
+def test_tekton_callback_rejects_unselected_test(
+    mock_scan, mock_tekton_post, tekton_client
+):
+    mock_scan.return_value = ("2" * 40, ["tests/test_app.py::test_home"])
+    mock_tekton_post.return_value.raise_for_status.return_value = None
+    scan = tekton_client.post(
+        "/api/scan", json={"repository_url": "https://github.com/example/invalid-result"}
+    ).json
+    execute = tekton_client.post(
+        "/api/execute",
+        json={
+            "project_id": scan["project_id"],
+            "commit_sha": scan["commit_sha"],
+            "test_ids": [scan["tests"][0]["id"]],
+        },
+    ).json
+
+    response = tekton_client.post(
+        f"/api/ci/runs/{execute['run_id']}/callback",
+        json={
+            "status": "completed",
+            "results": [
+                {
+                    "test_case_id": 9999,
+                    "status": "passed",
+                    "duration_seconds": 0.1,
+                }
+            ],
+        },
+        headers={"Authorization": "Bearer test-ci-token"},
+    )
+
+    assert response.status_code == 400
+    assert response.json["error"] == "CI returned an unselected test"
+
+
+@patch("execution_providers.requests.post")
+@patch("app.generate_tests_for_repository")
+@patch("app.scan_repository")
+def test_tekton_bundle_includes_generated_test_code(
+    mock_scan, mock_generate, mock_tekton_post, tekton_client
+):
+    mock_scan.return_value = ("3" * 40, [])
+    mock_generate.return_value = [
+        GeneratedTest(
+            file_path="generated_tests/test_generated.py",
+            test_name="test_generated_behavior",
+            content="def test_generated_behavior():\n    assert True\n",
+            purpose="Verify generated behavior",
+        )
+    ]
+    mock_tekton_post.return_value.raise_for_status.return_value = None
+
+    scan = tekton_client.post(
+        "/api/scan", json={"repository_url": "https://github.com/example/generated-ci"}
+    ).json
+    generated = tekton_client.post(
+        "/api/generate",
+        json={"project_id": scan["project_id"], "commit_sha": scan["commit_sha"]},
+    ).json
+    generated_test = generated["tests"][0]
+    run = tekton_client.post(
+        "/api/execute",
+        json={
+            "project_id": scan["project_id"],
+            "commit_sha": scan["commit_sha"],
+            "test_ids": [generated_test["id"]],
+        },
+    ).json
+
+    bundle = tekton_client.get(
+        f"/api/ci/runs/{run['run_id']}/bundle",
+        headers={"Authorization": "Bearer test-ci-token"},
+    )
+
+    assert bundle.status_code == 200
+    assert bundle.json["tests"][0]["source"] == "generated"
+    assert "def test_generated_behavior" in bundle.json["tests"][0]["content"]
 
 
 @patch("app.execute_tests")
