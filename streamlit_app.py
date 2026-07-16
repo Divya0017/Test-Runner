@@ -1,4 +1,5 @@
 import csv
+import html
 import io
 import os
 from datetime import datetime
@@ -10,7 +11,7 @@ import streamlit as st
 API_URL = os.getenv("API_URL", "http://127.0.0.1:5050")
 
 st.set_page_config(
-    page_title="Srija💕 Test Runner",
+    page_title="Test Runner",
     page_icon="🧪",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -38,6 +39,15 @@ st.markdown(
       .stButton>button, .stDownloadButton>button {border-radius:10px; min-height:42px; font-weight:650;}
       div[data-testid="stMetric"] {padding:.85rem 1rem; border:1px solid rgba(128,128,128,.18);
         border-radius:13px; background:rgba(128,128,128,.025);}
+      .db-table-wrap {overflow-x:auto; border:1px solid rgba(128,128,128,.22);
+        border-radius:12px; margin:.75rem 0 1.2rem; max-height:430px; overflow-y:auto;}
+      .db-table {width:100%; border-collapse:collapse; font-size:.88rem; white-space:nowrap;}
+      .db-table th {position:sticky; top:0; z-index:1; text-align:left; padding:.7rem .8rem;
+        background:#1e293b; color:#f8fafc; border-bottom:1px solid rgba(128,128,128,.28);}
+      .db-table td {padding:.62rem .8rem; border-bottom:1px solid rgba(128,128,128,.16);
+        max-width:360px; overflow:hidden; text-overflow:ellipsis;}
+      .db-table tr:last-child td {border-bottom:0;}
+      .db-table tbody tr:hover {background:rgba(99,102,241,.08);}
     </style>
     """,
     unsafe_allow_html=True,
@@ -112,6 +122,29 @@ def run_to_csv(run):
     return output.getvalue()
 
 
+def safe_html_table(rows, columns):
+    """Build a safe HTML table without Streamlit's PyArrow dataframe conversion."""
+    headers = "".join(f"<th>{html.escape(str(column))}</th>" for column in columns)
+    body = []
+    for row in rows:
+        cells = []
+        for column in columns:
+            value = row.get(column)
+            display_value = "—" if value is None else str(value).replace("\n", " ")
+            if len(display_value) > 140:
+                display_value = f"{display_value[:137]}..."
+            cells.append(
+                f'<td title="{html.escape(display_value, quote=True)}">'
+                f"{html.escape(display_value)}</td>"
+            )
+        body.append(f"<tr>{''.join(cells)}</tr>")
+    return (
+        '<div class="db-table-wrap"><table class="db-table">'
+        f"<thead><tr>{headers}</tr></thead><tbody>{''.join(body)}</tbody>"
+        "</table></div>"
+    )
+
+
 def show_run_details(run):
     st.subheader(f"Run #{run['run_id']} details")
     st.caption(f"{run['repository_url']} · commit {run['commit_sha'][:10]} · {display_date(run['created_at'])}")
@@ -158,7 +191,7 @@ def show_run_details(run):
 
 def dashboard_page():
     st.markdown(
-        """<div class="hero"><h1>Srija💕 Test Runner</h1>
+        """<div class="hero"><h1>Test Runner</h1>
         <p>Scan repositories, execute selected tests once, and review every saved result.</p></div>""",
         unsafe_allow_html=True,
     )
@@ -375,10 +408,16 @@ def history_page():
         }
         for run in filtered
     ]
-    st.dataframe(rows, use_container_width=True, hide_index=True)
     if not filtered:
         st.warning("No runs match the selected filters.")
         return
+    st.markdown(
+        safe_html_table(
+            rows,
+            ["Run", "Repository", "Commit", "Tests", "Passed", "Failed", "Status", "Created"],
+        ),
+        unsafe_allow_html=True,
+    )
 
     labels = {run["run_id"]: f"Run #{run['run_id']} · {repository_name(run['repository_url'])} · {run['commit_sha'][:8]}" for run in filtered}
     selected_id = st.selectbox("Open run details", list(labels), format_func=lambda run_id: labels[run_id])
@@ -442,7 +481,12 @@ def database_page():
                 st.info(f"The `{table_name}` table is empty.")
                 continue
 
-            st.dataframe(rows, use_container_width=True, hide_index=True)
+            # Use a regular HTML table because st.dataframe sends long mixed
+            # database values through PyArrow, which crashes on some macOS setups.
+            st.markdown(
+                safe_html_table(rows, table_data["columns"]),
+                unsafe_allow_html=True,
+            )
 
             row_labels = {
                 row["id"]: f"ID {row['id']}" for row in rows if "id" in row
@@ -471,7 +515,7 @@ def database_page():
 
 
 with st.sidebar:
-    st.title("Srija💕 Test Runner")
+    st.title(" Test Runner")
     st.caption("Repository testing dashboard")
     st.divider()
     page = st.radio(
