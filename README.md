@@ -1,4 +1,4 @@
-# Srija💕 Test Runner
+# Test Runner
 
 This project accepts a public GitHub repository, discovers pytest tests, lets the
 user select tests, executes them, and stores each result in a database.
@@ -47,11 +47,11 @@ AirPlay Receiver service that often occupies port 5000.
 
 | Application | URL | Purpose |
 |---|---|---|
-| Srija💕 Test Runner | `http://localhost:8501` | Scan repositories and execute tests |
-| Srija Portal | `http://127.0.0.1:5001` | Flask login and dashboard application |
+| Test Runner | `http://localhost:8501` | Scan repositories and execute tests |
+| Portal | `http://127.0.0.1:5001` | Flask login and dashboard application |
 
 Port `5050` is an internal API used by Streamlit. It is not a third application.
-Opening it in a browser redirects to the Srija💕 Test Runner.
+Opening it in a browser redirects to the Test Runner.
 
 To use PostgreSQL instead:
 
