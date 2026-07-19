@@ -20,6 +20,7 @@ from execution_providers import ExecutionRequest, get_execution_provider
 from generator_service import generate_tests_for_repository, generator_status
 from repository_service import (
     execute_tests,
+    latest_commit,
     make_idempotency_key,
     scan_repository,
     validate_repository_url,
@@ -81,18 +82,23 @@ def create_app(test_config=None):
         try:
             repository_url = validate_repository_url(request.json.get("repository_url", ""))
             project = Project.query.filter_by(repository_url=repository_url).first()
-            if not project:
+            if project:
+                commit_sha = latest_commit(repository_url)
+                scan_record = RepositoryScan.query.filter_by(
+                    project_id=project.id, commit_sha=commit_sha
+                ).first()
+                if scan_record:
+                    return jsonify(scan_response(project, commit_sha, cached=True))
+                commit_sha, discovered_tests = scan_repository(
+                    repository_url, commit_sha=commit_sha
+                )
+            else:
                 project = Project(repository_url=repository_url)
                 db.session.add(project)
                 db.session.commit()
+                commit_sha, discovered_tests = scan_repository(repository_url)
 
-            commit_sha, discovered_tests = scan_repository(repository_url)
-            scan_record = RepositoryScan.query.filter_by(
-                project_id=project.id, commit_sha=commit_sha
-            ).first()
-            cached = scan_record is not None
-            if not scan_record:
-                db.session.add(RepositoryScan(project_id=project.id, commit_sha=commit_sha))
+            db.session.add(RepositoryScan(project_id=project.id, commit_sha=commit_sha))
 
             for discovered in discovered_tests:
                 # String support keeps the scan service easy to mock in API tests.
@@ -118,7 +124,7 @@ def create_app(test_config=None):
                 elif content and not existing.content:
                     existing.content = content
             db.session.commit()
-            return jsonify(scan_response(project, commit_sha, cached))
+            return jsonify(scan_response(project, commit_sha, cached=False))
         except (ValueError, RuntimeError) as error:
             db.session.rollback()
             return jsonify({"error": str(error)}), 400

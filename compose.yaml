@@ -1,0 +1,45 @@
+services:
+  api:
+    build: .
+    command: ["flask", "--app", "app", "run", "--host=0.0.0.0", "--port=5050"]
+    ports:
+      - "5050:5050"
+    environment:
+      DATABASE_URL: sqlite:////data/test_runner.db
+      EXECUTION_PROVIDER: tekton
+      PIPELINE_VERSION: v1
+      TEKTON_EVENT_URL: http://desktop-control-plane:30080
+      TEKTON_NAMESPACE: default
+      PUBLIC_API_URL: http://172.19.0.10:5050
+      CI_CALLBACK_TOKEN: ${CI_CALLBACK_TOKEN:-local-tekton-development-token}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-5.4-mini}
+    volumes:
+      - test-runner-data:/data
+    networks:
+      default: {}
+      kind:
+        ipv4_address: 172.19.0.10
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5050/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  ui:
+    build: .
+    command: ["streamlit", "run", "streamlit_app.py", "--server.address=0.0.0.0", "--server.port=8501", "--server.headless=true", "--browser.gatherUsageStats=false"]
+    ports:
+      - "8501:8501"
+    environment:
+      API_URL: http://api:5050
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  test-runner-data:
+
+networks:
+  kind:
+    external: true

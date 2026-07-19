@@ -1,0 +1,7 @@
+[
+  {
+    "op": "replace",
+    "path": "/spec/template/spec/containers/0/args/9",
+    "value": "busybox:1.36.1"
+  }
+]

@@ -6,4 +6,5 @@ __pycache__/
 instance/
 *.db
 .pytest_cache/
+.test-tmp/
 .streamlit/secrets.toml
