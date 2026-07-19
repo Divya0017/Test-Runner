@@ -61,14 +61,64 @@ def discover_tests(repository_root):
             continue
 
         relative_path = path.relative_to(repository_root).as_posix()
+        classes = {
+            item.name: item for item in tree.body if isinstance(item, ast.ClassDef)
+        }
+
+        def class_is_disabled(class_node):
+            for child in class_node.body:
+                if not isinstance(child, (ast.Assign, ast.AnnAssign)):
+                    continue
+                targets = child.targets if isinstance(child, ast.Assign) else [child.target]
+                if not any(isinstance(target, ast.Name) and target.id == "__test__" for target in targets):
+                    continue
+                value = child.value
+                return isinstance(value, ast.Constant) and value.value is False
+            return False
+
+        def is_unittest_case(class_node, seen=None):
+            seen = seen or set()
+            if class_node.name in seen:
+                return False
+            seen.add(class_node.name)
+            for base in class_node.bases:
+                base_name = None
+                if isinstance(base, ast.Name):
+                    base_name = base.id
+                elif isinstance(base, ast.Attribute):
+                    base_name = base.attr
+                if base_name == "TestCase":
+                    return True
+                if base_name in classes and is_unittest_case(classes[base_name], seen):
+                    return True
+            return False
+
+        def collected_methods(class_node, seen=None):
+            seen = seen or set()
+            if class_node.name in seen:
+                return {}
+            seen.add(class_node.name)
+            methods = {}
+            for base in class_node.bases:
+                if isinstance(base, ast.Name) and base.id in classes:
+                    methods.update(collected_methods(classes[base.id], seen.copy()))
+            for child in class_node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    methods[child.name] = child
+            return methods
+
         for item in tree.body:
             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test_"):
                 discovered.append(
                     {"node_id": f"{relative_path}::{item.name}", "content": file_content}
                 )
-            elif isinstance(item, ast.ClassDef) and item.name.startswith("Test"):
-                for method in item.body:
-                    if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) and method.name.startswith("test_"):
+            elif (
+                isinstance(item, ast.ClassDef)
+                and (item.name.startswith("Test") or is_unittest_case(item))
+                and not class_is_disabled(item)
+            ):
+                for method in collected_methods(item).values():
+                    if method.name.startswith("test_"):
                         discovered.append(
                             {
                                 "node_id": f"{relative_path}::{item.name}::{method.name}",
@@ -78,8 +128,8 @@ def discover_tests(repository_root):
     return discovered
 
 
-def scan_repository(repository_url):
-    commit_sha = latest_commit(repository_url)
+def scan_repository(repository_url, commit_sha=None):
+    commit_sha = commit_sha or latest_commit(repository_url)
     with tempfile.TemporaryDirectory(prefix="repo_scan_") as temp_dir:
         root = Path(temp_dir) / "repository"
         clone_repository(repository_url, commit_sha, root)

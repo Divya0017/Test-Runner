@@ -135,6 +135,26 @@ cd sample_flask_project
 pytest -q
 ```
 
+## Run with Docker and Tekton locally
+
+Enable Kubernetes in Docker Desktop first. Then install Tekton and expose its
+EventListener to the API container:
+
+```powershell
+.\tekton\setup-local.ps1
+```
+
+In a second terminal, build and start the API and Streamlit containers:
+
+```powershell
+docker compose up --build
+```
+
+Open `http://localhost:8501`. The API container joins Docker Desktop's `kind`
+network and calls the local EventListener through its NodePort. The Compose configuration uses the same local
+callback token as `setup-local.ps1`; pass `-CallbackToken` and set the
+`CI_CALLBACK_TOKEN` environment variable to the same value to override it.
+
 ## API endpoints
 
 | Method | Endpoint | Purpose |

@@ -388,6 +388,26 @@ def test_scan_saves_discovered_tests(mock_scan, client):
     assert response.json["tests"][0]["node_id"] == "tests/test_login.py::test_login"
 
 
+@patch("app.latest_commit", return_value="a" * 40)
+@patch("app.scan_repository")
+def test_scan_reuses_cached_commit_without_cloning(
+    mock_scan, mock_latest_commit, client
+):
+    mock_scan.return_value = ("a" * 40, ["tests/test_login.py::test_login"])
+    payload = {"repository_url": "https://github.com/example/cached-demo"}
+
+    first = client.post("/api/scan", json=payload)
+    second = client.post("/api/scan", json=payload)
+
+    assert first.status_code == 200
+    assert first.json["cached"] is False
+    assert second.status_code == 200
+    assert second.json["cached"] is True
+    assert second.json["tests"] == first.json["tests"]
+    mock_latest_commit.assert_called_once_with(payload["repository_url"])
+    mock_scan.assert_called_once_with(payload["repository_url"])
+
+
 @patch("app.scan_repository")
 def test_scan_saves_repository_test_code_for_viewing(mock_scan, client):
     source = "def test_login():\n    assert True\n"
